@@ -30,9 +30,29 @@ int main() {
     settings.set_int(lt::settings_pack::alert_mask, lt::alert_category::error | lt::alert_category::storage);
     lt::session session(settings);
     std::map<std::string,lt::torrent_handle> handles;
+    std::map<std::string,std::pair<std::string,std::string>> moves;
+    std::map<std::string,std::string> move_tokens;
+    auto record_moves = [&](std::vector<lt::alert*> const& alerts) {
+        for (auto a: alerts) {
+            auto moved=lt::alert_cast<lt::storage_moved_alert>(a);
+            auto failed=lt::alert_cast<lt::storage_moved_failed_alert>(a);
+            if (!moved && !failed) continue;
+            auto const& h=moved ? moved->handle : failed->handle;
+            for (auto const& entry: handles) if (entry.second==h) {
+                moves[entry.first] = moved ? std::make_pair(std::string("Moved"),std::string())
+                    : std::make_pair(std::string("Failed"), failed->error.value() == 0
+                        ? std::string("The destination may already contain a file with the same name.")
+                        : failed->error.message());
+                break;
+            }
+        }
+    };
     std::string line;
     while (std::getline(std::cin,line)) {
         try {
+            std::vector<lt::alert*> recent;
+            session.pop_alerts(&recent);
+            record_moves(recent);
             std::vector<std::string> fields;
             std::stringstream stream(line);
             std::string field;
@@ -53,7 +73,7 @@ int main() {
                 }
             } else if (cmd=="REMOVE") {
                 auto it=handles.find(id);
-                if (it!=handles.end()) { session.remove_torrent(it->second); handles.erase(it); }
+                if (it!=handles.end()) { session.remove_torrent(it->second); handles.erase(it); moves.erase(id); move_tokens.erase(id); }
             } else if (cmd=="SETTINGS") {
                 int down=std::stoi(fields.at(2)), up=std::stoi(fields.at(3));
                 if (down<0 || up<0) throw std::runtime_error("Invalid speed limit");
@@ -61,6 +81,14 @@ int main() {
                 limits.set_int(lt::settings_pack::download_rate_limit,down);
                 limits.set_int(lt::settings_pack::upload_rate_limit,up);
                 session.apply_settings(limits);
+            } else if (cmd=="MOVE") {
+                if (moves[id].first=="Moving") throw std::runtime_error("A move is already in progress.");
+                auto path=decode(fields.at(2));
+                if (path.empty() || path[0]!='/') throw std::runtime_error("Choose an absolute folder path.");
+                auto token=fields.at(3);
+                handles.at(id).move_storage(path,lt::move_flags_t::fail_if_exist);
+                moves[id] = {"Moving",""};
+                move_tokens[id] = token;
             } else if (cmd=="DELETE") {
                 auto h=handles.at(id);
                 auto hashes=h.info_hashes();
@@ -72,6 +100,7 @@ int main() {
                     session.wait_for_alert(std::chrono::seconds(1));
                     std::vector<lt::alert*> alerts;
                     session.pop_alerts(&alerts);
+                    record_moves(alerts);
                     for (auto a:alerts) {
                         if (auto d=lt::alert_cast<lt::torrent_deleted_alert>(a); d && d->info_hashes==hashes) {
                             finished=true;
@@ -102,7 +131,7 @@ int main() {
                 else if (st.state==lt::torrent_status::checking_files || st.state==lt::torrent_status::checking_resume_data) state="Checking";
                 else if (st.state==lt::torrent_status::downloading_metadata) state="Finding metadata";
                 else state="Downloading";
-                std::cout<<"STATUS\t"<<encode(st.name)<<"\t"<<st.progress<<"\t"<<st.download_rate<<"\t"<<st.upload_rate<<"\t"<<st.num_peers<<"\t"<<encode(state)<<"\t"<<encode(st.errc ? st.errc.message() : "")<<"\t"<<st.all_time_upload<<"\t"<<st.total_wanted<<std::endl;
+                std::cout<<"STATUS\t"<<encode(st.name)<<"\t"<<st.progress<<"\t"<<st.download_rate<<"\t"<<st.upload_rate<<"\t"<<st.num_peers<<"\t"<<encode(state)<<"\t"<<encode(st.errc ? st.errc.message() : "")<<"\t"<<st.all_time_upload<<"\t"<<st.total_wanted<<"\t"<<encode(moves[id].first)<<"\t"<<encode(moves[id].second)<<"\t"<<move_tokens[id]<<std::endl;
                 continue;
             }
             std::cout<<"OK"<<std::endl;

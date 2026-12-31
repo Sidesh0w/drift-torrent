@@ -27,6 +27,9 @@ struct Snapshot: Sendable {
     var error = ""
     var uploaded: Int64 = 0
     var size: Int64 = 0
+    var moveState = ""
+    var moveError = ""
+    var moveToken = ""
 }
 func hex(_ s: String) -> String { s.utf8.map { String(format: "%02x", $0) }.joined() }
 func unhex(_ s: String) -> String {
@@ -113,7 +116,10 @@ final class Engine: @unchecked Sendable {
                             down: Int(r[3]) ?? 0, up: Int(r[4]) ?? 0, peers: Int(r[5]) ?? 0,
                             state: unhex(r[6]), error: unhex(r[7]),
                             uploaded: r.count > 8 ? (Int64(r[8]) ?? 0) : 0,
-                            size: r.count > 9 ? (Int64(r[9]) ?? 0) : 0)
+                            size: r.count > 9 ? (Int64(r[9]) ?? 0) : 0,
+                            moveState: r.count > 10 ? unhex(r[10]) : "",
+                            moveError: r.count > 11 ? unhex(r[11]) : "",
+                            moveToken: r.count > 12 ? r[12] : "")
                     } catch {
                         result[item.id] = Snapshot(state: "Error", error: error.localizedDescription)
                     }
@@ -122,6 +128,18 @@ final class Engine: @unchecked Sendable {
             } catch {
                 completion(result, error.localizedDescription)
             }
+        }
+    }
+    func move(_ id: UUID, to path: String, token: UUID, completion: @escaping @Sendable (String?) -> Void) {
+        queue.async {
+            do {
+                try self.start()
+                guard self.known[id] != nil else {
+                    throw NSError(domain: "Drift", code: 5, userInfo: [NSLocalizedDescriptionKey: "The transfer is not loaded in the engine."])
+                }
+                _ = try self.request(["MOVE", id.uuidString, hex(path), token.uuidString])
+                completion(nil)
+            } catch { completion(error.localizedDescription) }
         }
     }
     func action(_ command: String, id: UUID, completion: @escaping @Sendable (String?, String?) -> Void) {
@@ -207,6 +225,11 @@ func speedText(_ bytes: Int) -> String {
     @Published var snapshots: [UUID: Snapshot] = [:]
     @Published var engineError: String?
     @Published var actionError: String?
+    @Published private(set) var moving = [UUID: String]() {
+        didSet { MoveActivity.count = moving.count }
+    }
+    private var moveTokens = [UUID: UUID]()
+    private var startedMoves = Set<UUID>()
     private var removing = Set<UUID>()
     @Published var preferences: Preferences
     var folder: String { preferences.folder }
@@ -249,6 +272,7 @@ func speedText(_ bytes: Int) -> String {
             Task { @MainActor in
                 guard let self else { return }
                 self.snapshots = result; self.engineError = error; self.busy = false
+                self.finishMoves(result)
                 self.applyCompletionRules(result)
                 let speeds = self.speeds
                 DockSpeedMonitor.shared.update(down: speeds.down, up: speeds.up)
@@ -261,7 +285,7 @@ func speedText(_ bytes: Int) -> String {
         var completed = [UUID]()
         for i in items.indices {
             let id = items[i].id
-            guard !removing.contains(id), let snapshot = result[id] else { continue }
+            guard !removing.contains(id), moving[id] == nil, let snapshot = result[id] else { continue }
             let previous = lastUploads[id] ?? 0
             let delta = snapshot.uploaded >= previous ? snapshot.uploaded - previous : snapshot.uploaded
             lastUploads[id] = snapshot.uploaded
@@ -320,9 +344,17 @@ func speedText(_ bytes: Int) -> String {
     func toggle(_ id: UUID) {
         if let i = items.firstIndex(where: { $0.id == id }) { items[i].paused.toggle(); save() }
     }
+    var finishedItems: [Transfer] {
+        items.filter { item in
+            guard moving[item.id] == nil, !removing.contains(item.id), let snapshot = snapshots[item.id] else { return false }
+            guard snapshot.error.isEmpty else { return false }
+            return snapshot.state == "Seeding" || snapshot.state == "Finished"
+                || (snapshot.state == "Paused" && snapshot.progress >= 1)
+        }
+    }
     func action(_ command: String, _ id: UUID) {
         let deleting = command == "REMOVE" || command == "DELETE"
-        if deleting && removing.contains(id) { return }
+        if deleting && (removing.contains(id) || moving[id] != nil) { return }
         if deleting { removing.insert(id) }
         engine.action(command, id: id) { [weak self] value, error in
             Task { @MainActor in
@@ -340,6 +372,55 @@ func speedText(_ bytes: Int) -> String {
                 if let error { self.actionError = error }
             }
         }
+    }
+    func chooseLocation(_ item: Transfer) {
+        guard moving[item.id] == nil, !removing.contains(item.id) else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Move"
+        panel.message = "Choose the download folder for this torrent."
+        panel.directoryURL = URL(fileURLWithPath: item.savePath ?? folder, isDirectory: true)
+        guard panel.runModal() == .OK, let destination = panel.url?.standardizedFileURL.path else { return }
+        let current = URL(fileURLWithPath: item.savePath ?? folder, isDirectory: true).standardizedFileURL.path
+        guard destination != current else { return }
+        let token = UUID()
+        moveTokens[item.id] = token
+        moving[item.id] = destination
+        engine.move(item.id, to: destination, token: token) { [weak self] error in
+            Task { @MainActor in
+                guard let self else { return }
+                if let error {
+                    self.moving.removeValue(forKey: item.id)
+                    self.moveTokens.removeValue(forKey: item.id)
+                    self.actionError = error
+                } else {
+                    self.startedMoves.insert(item.id)
+                    self.refresh()
+                }
+            }
+        }
+    }
+    private func finishMoves(_ result: [UUID: Snapshot]) {
+        var changed = false
+        for id in Array(startedMoves) {
+            guard let snapshot = result[id], let destination = moving[id],
+                  snapshot.moveToken == moveTokens[id]?.uuidString else { continue }
+            if snapshot.moveState == "Moved" {
+                if let index = items.firstIndex(where: { $0.id == id }) {
+                    items[index].savePath = destination
+                    changed = true
+                }
+            } else if snapshot.moveState == "Failed" {
+                actionError = "Could not move the torrent: " + snapshot.moveError
+            } else { continue }
+            startedMoves.remove(id)
+            moveTokens.removeValue(forKey: id)
+            moving.removeValue(forKey: id)
+        }
+        if changed { persistQueue() }
     }
     func openFolder(_ item: Transfer) {
         let root = URL(fileURLWithPath: item.savePath ?? folder, isDirectory: true)
@@ -459,9 +540,11 @@ struct SettingsView: View {
     }
 }
 struct Deletion: Identifiable {
-    let item: Transfer
+    let id = UUID()
+    let items: [Transfer]
     let files: Bool
-    var id: UUID { item.id }
+    init(item: Transfer, files: Bool) { self.items = [item]; self.files = files }
+    init(items: [Transfer], files: Bool) { self.items = items; self.files = files }
 }
 struct Content: View {
     @ObservedObject var store: Store
@@ -473,13 +556,53 @@ struct Content: View {
     @State var deletion: Deletion?
     @State var details: Transfer?
     @State var showSettings = false
+    @State var showClean = false
+    @State var selection = Set<UUID>()
+    @State var selectionAnchor: UUID?
     var visible: [Transfer] {
         store.items.filter { filter == "All" || (filter == "Paused" ? $0.paused : !$0.paused) }
     }
     func rate(_ n: Int) -> String { ByteCountFormatter.string(fromByteCount: Int64(n), countStyle: .file) + "/s" }
+    private func select(_ item: Transfer) {
+        let modifiers = NSEvent.modifierFlags
+        if modifiers.contains(.shift), let anchor = selectionAnchor,
+           let a = visible.firstIndex(where: { $0.id == anchor }),
+           let b = visible.firstIndex(where: { $0.id == item.id }) {
+            selection = Set(visible[min(a, b)...max(a, b)].map(\.id))
+        } else if modifiers.contains(.command) {
+            if selection.contains(item.id) { selection.remove(item.id) } else { selection.insert(item.id) }
+            selectionAnchor = item.id
+        } else {
+            selection = [item.id]
+            selectionAnchor = item.id
+        }
+    }
     @ViewBuilder func transferMenu(_ item: Transfer) -> some View {
+        let targets = selection.contains(item.id) ? store.items.filter { selection.contains($0.id) } : [item]
+        Button("Select All") {
+            selection = Set(visible.map(\.id))
+            selectionAnchor = visible.first?.id
+        }
+        Divider()
+        if targets.count > 1 {
+            Button("Pause Selected", systemImage: "pause.fill") {
+                for target in targets where !target.paused { store.toggle(target.id) }
+            }
+            Button("Resume Selected", systemImage: "play.fill") {
+                for target in targets where target.paused { store.toggle(target.id) }
+            }
+            Divider()
+            Button("Delete \(targets.count) Torrents", role: .destructive) {
+                deletion = Deletion(items: targets, files: false)
+            }.disabled(targets.contains { store.moving[$0.id] != nil })
+            Button("Delete \(targets.count) Torrents with Files…", role: .destructive) {
+                deletion = Deletion(items: targets, files: true)
+            }.disabled(targets.contains { store.moving[$0.id] != nil })
+        } else {
         Button("Pause", systemImage: "pause.fill") { if !item.paused { store.toggle(item.id) } }.disabled(item.paused)
         Button("Open Folder", systemImage: "folder") { store.openFolder(item) }
+        Button("Change Download Location…", systemImage: "folder.badge.gearshape") { store.chooseLocation(item) }
+            .disabled(store.moving[item.id] != nil)
         Button("Resume", systemImage: "play.fill") { if item.paused { store.toggle(item.id) } }.disabled(!item.paused)
         Divider()
         Button("Recheck Files", systemImage: "arrow.clockwise") { store.action("RECHECK", item.id) }
@@ -487,7 +610,10 @@ struct Content: View {
         Button("Properties", systemImage: "info.circle") { details = item }
         Divider()
         Button("Delete", role: .destructive) { deletion = Deletion(item: item, files: false) }
+            .disabled(store.moving[item.id] != nil)
         Button("Delete with Files…", role: .destructive) { deletion = Deletion(item: item, files: true) }
+            .disabled(store.moving[item.id] != nil)
+        }
     }
     var body: some View {
         HStack(spacing: 0) {
@@ -520,13 +646,17 @@ struct Content: View {
                 HStack {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(filter == "All" ? "Transfers" : filter).font(.system(size: 29, weight: .bold))
-                        Text("\(visible.count) items").font(.subheadline).foregroundStyle(.secondary)
+                        Text(selection.isEmpty ? "\(visible.count) items" : "\(selection.count) selected")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                            .help("Click to select, Command-click to select multiple, or Shift-click to select a range.")
                     }
                     Spacer()
                     Menu {
                         Button("Open torrent file…") { importing = true }
                         Button("Add magnet link…") { magnet = ""; showMagnet = true }
                     } label: { Label("Add", systemImage: "plus") }.fixedSize()
+                    Button { showClean = true } label: { Label("Clean", systemImage: "brush") }
+                        .disabled(store.finishedItems.isEmpty)
                 }
                 Divider()
                 if let error = store.engineError { Text(error).foregroundStyle(.red) }
@@ -557,13 +687,23 @@ struct Content: View {
                                     }.buttonStyle(.borderless)
                                     ProgressView(value: min(1, max(0, s.progress))).tint(.teal)
                                     HStack {
-                                        Text("\(item.paused ? "Paused" : s.state) · \(Int(s.progress * 100))%")
+                                        Text("\(store.moving[item.id] != nil ? "Moving files" : item.paused ? "Paused" : s.state) · \(Int(s.progress * 100))%")
                                         Spacer()
                                         Text("↓ \(rate(s.down))   ↑ \(rate(s.up))   · \(s.peers) peers")
                                     }.font(.caption).foregroundStyle(.secondary)
                                     if !s.error.isEmpty { Text(s.error).font(.caption).foregroundStyle(.red) }
                                 }.padding(14).background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
+                                .overlay {
+                                    if selection.contains(item.id) {
+                                        RoundedRectangle(cornerRadius: 12)
+                                            .fill(Color.accentColor.opacity(0.12))
+                                            .overlay {
+                                                RoundedRectangle(cornerRadius: 12).stroke(Color.accentColor, lineWidth: 2)
+                                            }.allowsHitTesting(false)
+                                    }
+                                }
                                 .contentShape(Rectangle())
+                                .onTapGesture { select(item) }
                                 .contextMenu { transferMenu(item) }
                             }
                         }
@@ -608,9 +748,22 @@ struct Content: View {
                 }
             }.padding(24).frame(width: 420)
         }
-        .confirmationDialog(deletion?.files == true ? "Delete torrent and downloaded files?" : "Delete torrent?", isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } }), titleVisibility: .visible, presenting: deletion) { value in
+        .onChange(of: store.items.map(\.id)) { _, ids in
+            selection.formIntersection(Set(ids))
+        }
+        .onChange(of: filter) { _, _ in selection.removeAll(); selectionAnchor = nil }
+        .alert("Clean finished torrents?", isPresented: $showClean) {
+            Button("OK", role: .destructive) {
+                for item in store.finishedItems { store.action("REMOVE", item.id) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This removes finished torrents from the list. Downloaded files will stay on disk.")
+        }
+        .confirmationDialog(deletion?.files == true ? "Delete torrents and downloaded files?" : "Delete torrents?", isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } }), titleVisibility: .visible, presenting: deletion) { value in
             Button(value.files ? "Delete with Files" : "Delete", role: .destructive) {
-                store.action(value.files ? "DELETE" : "REMOVE", value.item.id)
+                for item in value.items { store.action(value.files ? "DELETE" : "REMOVE", item.id) }
+                selection.subtract(value.items.map(\.id))
                 deletion = nil
             }
             Button("Cancel", role: .cancel) { deletion = nil }
@@ -640,7 +793,22 @@ struct Content: View {
         } message: { Text(error) }
     }
 }
+@MainActor enum MoveActivity {
+    static var count = 0
+}
+@MainActor final class DriftAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard MoveActivity.count > 0 else { return .terminateNow }
+        let alert = NSAlert()
+        alert.messageText = "Files are still moving"
+        alert.informativeText = "Wait for the move to finish before quitting Drift Torrent."
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
+        return .terminateCancel
+    }
+}
 @main struct DriftApp: App {
+    @NSApplicationDelegateAdaptor(DriftAppDelegate.self) private var appDelegate
     @StateObject private var store = Store()
-    var body: some Scene { WindowGroup("Drift Torrent") { Content(store: store) }.defaultSize(width: 850, height: 540) }
+    var body: some Scene { Window("Drift Torrent", id: "main") { Content(store: store) }.defaultSize(width: 850, height: 540) }
 }
